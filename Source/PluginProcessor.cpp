@@ -24,7 +24,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SimpleHaasAudioProcessor::cr
         juce::ParameterID { bypassParameterID, 1 }, "Bypass", false));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { delayParameterID, 1 }, "Delay",
-        juce::NormalisableRange<float> (0.0f, 40.0f, 0.01f), 12.0f,
+        juce::NormalisableRange<float> (0.0f, 40.0f, 0.01f), 13.0f,
         juce::AudioParameterFloatAttributes().withLabel ("ms")
             .withStringFromValueFunction ([] (float v, int) { return juce::String (v, 2) + " ms"; })));
     layout.add (std::make_unique<juce::AudioParameterChoice> (
@@ -55,20 +55,67 @@ void SimpleHaasAudioProcessor::setParameterValue (const char* parameterID, float
         param->setValueNotifyingHost (param->convertTo0to1 (plainValue));
 }
 
+const SimpleHaasAudioProcessor::ModePreset& SimpleHaasAudioProcessor::modePreset (int index)
+{
+    // Delay ms / Side (0 = L Delay, 1 = R Delay) / Delay Level dB.
+    // Output, Mono Check and Bypass are outside the presets.
+    // Order matches the mode parameter's choices.
+    static const ModePreset presets[] = {
+        {  8.0f, 1, -3.0f },   // Subtle
+        { 13.0f, 1,  0.0f },   // Vocal Wide
+        { 18.0f, 1,  0.0f },   // Guitar Wide
+        { 28.0f, 1,  0.0f },   // Extreme
+    };
+    return presets[juce::jlimit (0, (int) std::size (presets) - 1, index)];
+}
+
 void SimpleHaasAudioProcessor::applyModePresetIfChanged()
 {
     const int mode = (int) modeParameter->load();
-    if (lastMode < 0) { lastMode = mode; return; }
-    if (mode == lastMode) return;
+    // First block after load/prepare: only record the mode, so
+    // restored delay/side/delayLevel are never overwritten by
+    // the preset (a restored mismatch correctly shows " *").
+    if (lastMode < 0) { lastMode = mode; pendingModeReapply.exchange (-1); return; }
+    // An explicit re-apply request for the current mode (the
+    // editor menu re-selecting it) applies the preset even
+    // though the mode parameter value itself did not change.
+    // A request for any other index is stale (the parameter
+    // moved on) and is dropped; the normal change path below
+    // handles that case, so a preset is still applied exactly
+    // once per change.
+    const bool reapply = pendingModeReapply.exchange (-1) == mode;
+    if (mode == lastMode && ! reapply) return;
     lastMode = mode;
-    // Presets: Delay ms / Side (0=L,1=R) / Delay Level dB. Output & Mono Check untouched.
-    float ms = 13.0f, lvl = 0.0f; int side = 1;                    // Vocal Wide
-    if (mode == 0)      { ms = 8.0f;  lvl = -3.0f; }               // Subtle
-    else if (mode == 2) { ms = 18.0f; }                            // Guitar Wide
-    else if (mode == 3) { ms = 28.0f; }                            // Extreme
-    setParameterValue (delayParameterID, ms);
-    setParameterValue (sideParameterID, (float) side);
-    setParameterValue (delayLevelParameterID, lvl);
+    const auto& preset = modePreset (mode);
+    setParameterValue (delayParameterID, preset.delayMs);
+    setParameterValue (sideParameterID, (float) preset.side);
+    setParameterValue (delayLevelParameterID, preset.delayLevelDb);
+}
+
+bool SimpleHaasAudioProcessor::currentModeSettingsModified() const
+{
+    // Editor/message-thread use only. Compare in normalised
+    // space: one tolerance covers every parameter range, and
+    // 1e-4 is far below the parameter steps (Delay 0.01 ms over
+    // 0..40 ms = 2.5e-4 normalised; Delay Level 0.1 dB over
+    // -60..0 dB = 1.7e-3) yet far above float round-trip error
+    // through state save/restore. Only the three parameters a
+    // mode preset sets are compared; Output, Mono Check and
+    // Bypass never mark a mode as modified.
+    const auto& preset = modePreset ((int) modeParameter->load());
+    const struct { const char* id; float plainValue; } reference[] = {
+        { delayParameterID,      preset.delayMs },
+        { sideParameterID,       (float) preset.side },
+        { delayLevelParameterID, preset.delayLevelDb },
+    };
+    for (const auto& entry : reference)
+    {
+        auto* param = apvts.getParameter (entry.id);
+        if (param == nullptr) continue;
+        if (std::abs (param->getValue() - param->convertTo0to1 (entry.plainValue)) > 1.0e-4f)
+            return true;
+    }
+    return false;
 }
 
 void SimpleHaasAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
